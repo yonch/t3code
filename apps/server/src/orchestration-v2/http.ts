@@ -3,13 +3,17 @@ import {
   EnvironmentHttpApi,
   OrchestrationV2ThreadBoundedSnapshot,
   type OrchestrationProjectShell,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { dedupeHistoryPageBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
+import * as Cause from "effect/Cause";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import * as Predicate from "effect/Predicate";
+import * as RcMap from "effect/RcMap";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import { HttpApiSchemaError } from "effect/http-api/HttpApiError";
@@ -36,6 +40,7 @@ import {
   OLDER_THREAD_USER_TURN_LIMIT,
   type DeferredWorkMode,
 } from "./threadHistoryPaging.ts";
+import type { OrchestratorV2Error } from "./Orchestrator.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import {
@@ -56,6 +61,8 @@ const isThreadTranscriptTooLargeError = Schema.is(
 const encodeBoundedThreadSnapshotJson = Schema.encodeEffect(
   Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadBoundedSnapshot)),
 );
+
+const THREAD_SNAPSHOT_BODY_IDLE_TTL = "15 seconds";
 
 function isThreadNotFound(error: unknown): boolean {
   return (
@@ -144,28 +151,72 @@ export const layer = HttpApiBuilder.group(
       });
     });
 
-    const loadThreadSnapshot = Effect.fn("http.orchestration.loadThreadSnapshot")(function* (
-      threadId: Parameters<typeof threadManagement.getThreadSnapshot>[0],
-      failureReason:
-        | "orchestration_thread_snapshot_failed"
-        | "orchestration_thread_bounded_snapshot_failed"
-        | "orchestration_thread_history_failed",
-    ) {
-      return yield* threadManagement.getThreadSnapshot(threadId).pipe(
-        Effect.map((snapshot) => ({
-          ...snapshot,
-          projection: projectThreadProjectionForWire(snapshot.projection),
-        })),
-        Effect.catch(
-          Effect.fnUntraced(function* (error) {
-            if (isThreadNotFound(error)) {
-              return yield* failEnvironmentNotFound("thread_not_found");
-            }
-            return yield* failEnvironmentInternal(failureReason, error);
-          }),
-        ),
-      );
+    const failThreadSnapshot = Effect.fnUntraced(function* (error: OrchestratorV2Error) {
+      if (isThreadNotFound(error)) return yield* failEnvironmentNotFound("thread_not_found");
+      return yield* failEnvironmentInternal("orchestration_thread_snapshot_failed", error);
     });
+
+    const loadThreadSnapshotBody = Effect.fn("http.orchestration.loadThreadSnapshotBody")(
+      function* (threadId: ThreadId) {
+        const snapshot = yield* threadManagement
+          .getThreadSnapshot(threadId)
+          .pipe(Effect.catch(failThreadSnapshot));
+        const body = yield* encodeThreadSnapshotBody({
+          snapshotSequence: snapshot.snapshotSequence,
+          projection: projectThreadProjectionForWire(snapshot.projection),
+        }).pipe(
+          // The same defect, and the same empty 500, as a failed response encoding.
+          Effect.catch((cause) => Effect.die(new HttpApiSchemaError({ kind: "Body", cause }))),
+        );
+        // Each chunk is stringified as it is pulled; yield so a long thread does not hold the loop.
+        return yield* body.pipe(
+          Stream.tap(() => Effect.yieldNow),
+          Stream.runCollect,
+        );
+      },
+    );
+
+    const latestSnapshotVersions = new Map<ThreadId, string>();
+    // API clients poll whole threads, and a long one is 100 MB. Polls of an unchanged thread share
+    // one body, which is freed once they stop.
+    const threadSnapshotBodies = yield* RcMap.make({
+      lookup: Effect.fnUntraced(function* (key: {
+        readonly threadId: ThreadId;
+        readonly version: string;
+      }) {
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            if (latestSnapshotVersions.get(key.threadId) === key.version)
+              latestSnapshotVersions.delete(key.threadId);
+          }),
+        );
+        return yield* loadThreadSnapshotBody(key.threadId);
+      }),
+      idleTimeToLive: THREAD_SNAPSHOT_BODY_IDLE_TTL,
+    });
+    const readThreadSnapshotBody = Effect.fn("http.orchestration.readThreadSnapshotBody")(
+      function* (threadId: ThreadId) {
+        // Read before the body, so a body is never older than its version.
+        const content = yield* threadManagement
+          .getThreadSnapshotVersion(threadId)
+          .pipe(Effect.catch(failThreadSnapshot));
+        const version = yield* digest
+          .digestHex(Digest.sha256, new TextEncoder().encode(content))
+          .pipe(Effect.orDie);
+        const replaced = latestSnapshotVersions.get(threadId);
+        latestSnapshotVersions.set(threadId, version);
+        if (replaced !== undefined && replaced !== version)
+          yield* RcMap.invalidate(threadSnapshotBodies, { threadId, version: replaced });
+        const key = { threadId, version };
+        return yield* RcMap.get(threadSnapshotBodies, key).pipe(
+          // The map keeps failures too; the next read must try again.
+          Effect.tapCause((cause) =>
+            Cause.hasInterrupts(cause) ? Effect.void : RcMap.invalidate(threadSnapshotBodies, key),
+          ),
+        );
+      },
+      Effect.scoped,
+    );
 
     const loadThreadSnapshotWindow = Effect.fn("http.orchestration.loadThreadSnapshotWindow")(
       function* (
@@ -229,24 +280,12 @@ export const layer = HttpApiBuilder.group(
         Effect.fn("environment.orchestration.threadSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
-          const body = yield* loadThreadSnapshot(
-            args.params.threadId,
-            "orchestration_thread_snapshot_failed",
-          ).pipe(
-            Effect.flatMap((snapshot) =>
-              encodeThreadSnapshotBody({
-                snapshotSequence: snapshot.snapshotSequence,
-                projection: snapshot.projection,
-              }).pipe(
-                // The same defect, and the same empty 500, as a failed response encoding.
-                Effect.catch((cause) =>
-                  Effect.die(new HttpApiSchemaError({ kind: "Body", cause })),
-                ),
-              ),
-            ),
+          const body = yield* readThreadSnapshotBody(args.params.threadId).pipe(
             traceLocalHandlerWork,
           );
-          return HttpServerResponse.stream(body, { contentType: "application/json" });
+          return HttpServerResponse.stream(Stream.fromIterable(body, { chunkSize: 1 }), {
+            contentType: "application/json",
+          });
         }),
       )
       .handle(

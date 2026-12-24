@@ -1260,6 +1260,10 @@ export interface ProjectionStoreV2Shape {
     },
     ProjectionStoreV2Error
   >;
+  /** Equal versions mean `getThreadSnapshot` returns the same snapshot. */
+  readonly getThreadSnapshotVersion: (
+    threadId: ThreadId,
+  ) => Effect.Effect<string, ProjectionStoreV2Error>;
   /** Context handoffs come without `history` and `delivery`; no window reader uses them. */
   readonly getThreadSnapshotWindow: (
     threadId: ThreadId,
@@ -1324,6 +1328,8 @@ const threadTouch = (sql: SqlClient.SqlClient, threadId: ThreadId, updatedAt: st
 `;
 
 export const ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION = 2;
+
+const encodeSnapshotVersion = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 // The enclosing write or commit span already traces this projection bookkeeping.
 const recordProjectedSequence = Effect.fnUntraced(function* (
@@ -10277,6 +10283,31 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       },
     );
 
+    const getThreadSnapshotVersion: ProjectionStoreV2Shape["getThreadSnapshotVersion"] = Effect.fn(
+      "ProjectionStore.getThreadSnapshotVersion",
+    )(
+      function* (threadId) {
+        // Another thread's events can rewrite these records, so they are compared by content.
+        const shared = yield* getThreadRecords(threadId, [
+          "providerSessions",
+          "providerThreads",
+          "contextTransfers",
+        ]);
+        if (shared.thread.deletedAt !== null)
+          return yield* new ProjectionStoreThreadNotFoundError({ threadId });
+        const threadIds = [threadId];
+        let fork = inheritedRunFork(shared.thread);
+        while (fork !== null && !threadIds.includes(fork.threadId)) {
+          threadIds.push(fork.threadId);
+          fork = inheritedRunFork((yield* getThreadRecords(fork.threadId, [])).thread);
+        }
+        const sequence = yield* latestThreadEventSequence(threadId, threadIds);
+        return yield* encodeSnapshotVersion([sequence, shared]);
+      },
+      (effect, threadId) =>
+        sql.withTransaction(effect).pipe(Effect.mapError(controlReadError(threadId))),
+    );
+
     const getPullRequestThreadContext: ProjectionStoreV2Shape["getPullRequestThreadContext"] =
       Effect.fn("ProjectionStore.getPullRequestThreadContext")(
         function* (threadId) {
@@ -14235,6 +14266,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getRecoveryThreadIds: readOnReader(getRecoveryThreadIds),
       getUnreadableThreadIds: readOnReader(getUnreadableThreadIds),
       getThreadSnapshot: readOnReader(getThreadSnapshot),
+      getThreadSnapshotVersion: readOnReader(getThreadSnapshotVersion),
       getThreadSnapshotWindow: readOnReader(getThreadSnapshotWindow),
       getTimelinePage: readOnReader(getTimelinePage),
       getThreadHistoryPage: readOnReader(getThreadHistoryPage),

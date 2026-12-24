@@ -485,6 +485,7 @@ export interface ThreadManagementServiceShape {
   ) => Effect.Effect<OrchestrationV2ThreadProjection, Orchestrator.OrchestratorV2Error>;
   readonly getCheckpointContext: Orchestrator.OrchestratorV2["Service"]["getCheckpointContext"];
   readonly getThreadSnapshot: Orchestrator.OrchestratorV2["Service"]["getThreadSnapshot"];
+  readonly getThreadSnapshotVersion: Orchestrator.OrchestratorV2["Service"]["getThreadSnapshotVersion"];
   readonly getThreadTranscript: (
     threadId: ThreadId,
   ) => Effect.Effect<
@@ -816,6 +817,12 @@ const make = Effect.gen(function* () {
         observe?.("snapshot", snapshot.projection.visibleTurnItems);
         return snapshot;
       }),
+    );
+  const getThreadSnapshotVersion: ThreadManagementServiceShape["getThreadSnapshotVersion"] = (
+    threadId,
+  ) =>
+    ensureProjectionTranscript(threadId).pipe(
+      Effect.andThen(orchestrator.getThreadSnapshotVersion(threadId)),
     );
   // Full-thread exports can otherwise hold every SQLite reader and stall ordinary thread opens.
   const transcriptExportPermits = yield* Semaphore.make(2);
@@ -2397,6 +2404,7 @@ const make = Effect.gen(function* () {
     getThreadProjection,
     getCheckpointContext,
     getThreadSnapshot,
+    getThreadSnapshotVersion,
     getThreadTranscript,
     getThreadSnapshotWindow,
     getProjectThreadRecords,

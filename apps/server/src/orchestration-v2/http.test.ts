@@ -152,7 +152,10 @@ const rolledBackRun = Schema.decodeSync(OrchestrationV2Run)({
 // Serves the orchestration HTTP routes over real stores; `allowed` gates the read scope.
 const serveOrchestrationHttp = (
   allowed: () => boolean,
-  getThreadSnapshot?: ThreadManagementService.ThreadManagementServiceShape["getThreadSnapshot"],
+  getThreadSnapshot?: (
+    threadId: ThreadId,
+    load: ThreadManagementService.ThreadManagementServiceShape["getThreadSnapshot"],
+  ) => ReturnType<ThreadManagementService.ThreadManagementServiceShape["getThreadSnapshot"]>,
 ) =>
   Effect.gen(function* () {
     const runtime = ProviderReplayHarness.layerWithRegistry(
@@ -211,7 +214,12 @@ const serveOrchestrationHttp = (
             ? services
             : Context.add(services, ThreadManagementService.ThreadManagementService, {
                 ...Context.get(services, ThreadManagementService.ThreadManagementService),
-                getThreadSnapshot,
+                getThreadSnapshot: (threadId) =>
+                  getThreadSnapshot(
+                    threadId,
+                    Context.get(services, ThreadManagementService.ThreadManagementService)
+                      .getThreadSnapshot,
+                  ),
               }),
         ),
       ),
@@ -558,6 +566,121 @@ it.effect("leaves older settled threads out of the HTTP shell only when asked", 
 
 const decodeBoundedThreadSnapshot = Schema.decodeUnknownSync(
   Schema.toCodecJson(OrchestrationV2ThreadBoundedSnapshot),
+);
+
+it.effect("polls of an unchanged thread share one full snapshot load", () =>
+  Effect.gen(function* () {
+    let loads = 0;
+    let fail = false;
+    const { eventSink, handler } = yield* serveOrchestrationHttp(
+      () => true,
+      (threadId, load) =>
+        Effect.suspend(() => {
+          loads++;
+          return fail
+            ? Effect.fail(new OrchestratorProjectionError({ threadId, cause: "disk I/O" }))
+            : load(threadId);
+        }),
+    );
+    const read = Effect.promise(() =>
+      handler(
+        new Request(`http://localhost/api/orchestration/threads/${thread.id}`, {
+          headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT },
+        }),
+      ),
+    );
+    const readBody = read.pipe(
+      Effect.flatMap((response) => Effect.promise(() => response.json())),
+      Effect.map(decodeThreadSnapshot),
+    );
+    const writeItem = (item: OrchestrationV2TurnItem) =>
+      eventSink.write({
+        events: [
+          {
+            id: EventId.make(`shared-${item.id}`),
+            type: "turn-item.updated",
+            threadId: thread.id,
+            occurredAt: now,
+            payload: item,
+          },
+        ],
+      });
+
+    yield* writeItem(items[0]!);
+    const polls = yield* Effect.all([readBody, readBody, readBody], { concurrency: "unbounded" });
+    expect(yield* readBody).toEqual(polls[0]);
+    expect(polls[0].projection.turnItems).toHaveLength(1);
+    expect(loads).toBe(1);
+
+    yield* writeItem(items[1]!);
+    expect((yield* readBody).projection.turnItems).toHaveLength(2);
+    expect(loads).toBe(2);
+
+    // Another thread's event changes this snapshot without advancing this thread's sequence.
+    const other = { ...thread, id: ThreadId.make("other-thread") };
+    const providerThread = yield* decodeProviderThread({
+      id: ProviderThreadId.make("shared-provider-thread"),
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerSessionId: null,
+      appThreadId: thread.id,
+      ownerNodeId: null,
+      nativeThreadRef: null,
+      nativeConversationHeadRef: null,
+      status: "active",
+      firstRunOrdinal: null,
+      lastRunOrdinal: null,
+      handoffIds: [],
+      forkedFrom: null,
+      pendingBackgroundTasks: [],
+      contextUsage: null,
+      nativeMetadata: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("create-other"),
+          type: "thread.created",
+          threadId: other.id,
+          occurredAt: now,
+          payload: other,
+        },
+        {
+          id: EventId.make("other-provider-thread"),
+          type: "provider-thread.updated",
+          threadId: other.id,
+          occurredAt: now,
+          payload: providerThread,
+        },
+      ],
+    });
+    expect((yield* readBody).projection.providerThreads.map(({ id }) => id)).toEqual([
+      providerThread.id,
+    ]);
+    expect(loads).toBe(3);
+
+    // A failed load is not shared with later polls.
+    yield* writeItem(items[2]!);
+    fail = true;
+    expect((yield* read).status).toBe(500);
+    fail = false;
+    expect((yield* readBody).projection.turnItems).toHaveLength(3);
+
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("delete-source"),
+          type: "thread.deleted",
+          threadId: thread.id,
+          occurredAt: now,
+          payload: { ...thread, deletedAt: now },
+        },
+      ],
+    });
+    expect((yield* read).status).toBe(404);
+  }),
 );
 
 it.effect("returns weak ETag and 304 Not Modified for unchanged bounded thread snapshots", () =>
